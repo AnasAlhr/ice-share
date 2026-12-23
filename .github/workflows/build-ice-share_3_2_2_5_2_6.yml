@@ -1,0 +1,721 @@
+name: Build Ice.Share (Standalone Helper + Real Concurrency Benchmark)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_arm64:
+        description: "Build optional Linux ARM64 artifact (ubuntu-24.04-arm)"
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches: [main, master]
+
+env:
+  SCRIPT_FILE: qr_local_transfer_v6_2_2_5_6_2.py
+  PYTHON_VERSION: "3.11.9"
+  PYINSTALLER_VERSION: "6.11.1"
+  PILLOW_VERSION: "10.4.0"
+  QRLT_HELPER_PORT: "19876"
+
+jobs:
+  build-windows-x64:
+    # بوابة إلزامية أساسية: التطبيق + الأداة المساعدة المستقلة (--helper / --native-host) بدون حاجة لـ Python
+    runs-on: windows-latest
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+          cache: pip
+      - name: Verify required script, app_icon.ico & sensitive imports (pre-build)
+        id: script
+        shell: pwsh
+        run: |
+          if (Test-Path $env:SCRIPT_FILE) {
+            $scriptPath = $env:SCRIPT_FILE
+          } else {
+            $matches = @(Get-ChildItem -Filter "qr_local_transfer*.py" -File | Select-Object -ExpandProperty Name)
+            if ($matches.Count -eq 1) {
+              $scriptPath = $matches[0]
+              Write-Host "Auto-detected script: $scriptPath"
+            } elseif ($matches.Count -eq 0) {
+              throw "No script found! Expected '$env:SCRIPT_FILE' and no qr_local_transfer*.py file exists in repo."
+            } else {
+              $listText = $matches -join ", "
+              throw "Multiple matching scripts found ($listText). Set SCRIPT_FILE to the exact filename."
+            }
+          }
+          "path=$scriptPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if (-not (Test-Path "app_icon.ico")) {
+            throw "Required icon file 'app_icon.ico' is missing from the repository root."
+          }
+          python -c "import atexit, collections, concurrent.futures, gc, hashlib, io, re, signal, time, ctypes, http.client, http.server, ipaddress, json, secrets, shutil, socket, socketserver, struct, subprocess, tempfile, threading, tkinter, tkinter.font, tkinter.messagebox, urllib.parse, webbrowser, winreg, zipfile, zlib; print('CORE_IMPORTS_OK')"
+          if ($LASTEXITCODE -ne 0) {
+            throw "One or more core Python modules (including tkinter/tkinter.font) failed to import on Windows x64."
+          }
+      - name: Install pinned build dependencies (Windows x64)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller==$env:PYINSTALLER_VERSION" "pillow==$env:PILLOW_VERSION"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install pinned build dependencies on Windows x64."
+          }
+      - name: Verify syntax, self-check, smoke test & 32-stream concurrency benchmark (pre-build)
+        shell: pwsh
+        env:
+          QRLT_ALLOW_ANY_DRIVE: "1"
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          python -m py_compile "${{ steps.script.outputs.path }}"
+          if ($LASTEXITCODE -ne 0) { throw "py_compile failed (exit $LASTEXITCODE)!" }
+
+          function Invoke-PyCheck {
+            param([string]$Flag, [string]$ReportPath, [string]$ExpectedMarker, [string]$Label)
+            Remove-Item $ReportPath -ErrorAction SilentlyContinue
+            $env:QRLT_REPORT_FILE = $ReportPath
+            python "${{ steps.script.outputs.path }}" $Flag "--report-file=$ReportPath"
+            $rc = $LASTEXITCODE
+            $text = if (Test-Path $ReportPath) { Get-Content $ReportPath -Raw -Encoding UTF8 } else { "" }
+            Write-Host "${Label}: $text"
+            if ($rc -ne 0 -or -not (Test-Path $ReportPath) -or [string]::IsNullOrWhiteSpace($text) -or ($text -notmatch $ExpectedMarker) -or ($text -notmatch '"ok":\s*true')) {
+              throw "$Label failed (exit $rc)!"
+            }
+          }
+
+          Invoke-PyCheck "--self-check" (Join-Path $env:RUNNER_TEMP "selfcheck_pre_x64.txt") "ICE_SHARE_SELF_CHECK_OK" "SELF_CHECK_PRE_X64"
+          Invoke-PyCheck "--smoke-test" (Join-Path $env:RUNNER_TEMP "smoke_pre_x64.txt") "ICE_SHARE_SMOKE_TEST_OK" "SMOKE_TEST_PRE_X64"
+          Invoke-PyCheck "--benchmark-helper" (Join-Path $env:RUNNER_TEMP "benchmark_pre_x64.txt") "ICE_SHARE_HELPER_BENCHMARK_OK" "BENCHMARK_PRE_X64"
+      - name: Build Windows x64 standalone executable (includes --helper & --native-host)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "app_icon.ico")) {
+            throw "Required icon file 'app_icon.ico' is missing from the repository root."
+          }
+          $extraArgs = @(
+            "--log-level", "INFO",
+            "--icon", "app_icon.ico",
+            "--hidden-import", "winreg",
+            "--hidden-import", "hashlib",
+            "--hidden-import", "http.client",
+            "--hidden-import", "urllib.parse",
+            "--hidden-import", "tkinter",
+            "--hidden-import", "tkinter.font",
+            "--hidden-import", "tkinter.messagebox"
+          )
+          pyinstaller --noconfirm --clean --onefile --noconsole `
+            @extraArgs `
+            --name "Ice.Share-Windows-10-11-64bit" `
+            "${{ steps.script.outputs.path }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller failed with exit code $LASTEXITCODE."
+          }
+      - name: Post-build self-check, smoke test, 32-stream benchmark & SHA256
+        shell: pwsh
+        env:
+          QRLT_ALLOW_ANY_DRIVE: "1"
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          $exe = "dist/Ice.Share-Windows-10-11-64bit.exe"
+          if (-not (Test-Path $exe)) { throw "Built executable missing: $exe" }
+          $item = Get-Item $exe
+          if ($item.Length -le 5MB) { throw "Built executable is unexpectedly small: $exe" }
+
+          function Invoke-ExeCheck {
+            param(
+              [string]$ExePath,
+              [string]$Flag,
+              [string]$ReportPath,
+              [string]$ExpectedMarker,
+              [string]$Label,
+              [int]$TimeoutSec = 180
+            )
+            $fullRep = [System.IO.Path]::GetFullPath($ReportPath)
+            Remove-Item $fullRep -ErrorAction SilentlyContinue
+            $env:QRLT_REPORT_FILE = $fullRep
+            $proc = $null
+            $argList = @($Flag, "--report-file=$fullRep")
+            try {
+              $proc = Start-Process -FilePath $ExePath -ArgumentList $argList -PassThru -NoNewWindow
+              $finished = $proc.WaitForExit($TimeoutSec * 1000)
+              if (-not $finished) {
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                throw "$Label timed out after ${TimeoutSec}s."
+              }
+              $exitCode = $proc.ExitCode
+              $repText = if (Test-Path $fullRep) { Get-Content $fullRep -Raw -Encoding UTF8 } else { "" }
+              Write-Host "${Label}: $repText"
+              if ($exitCode -ne 0 -or -not (Test-Path $fullRep) -or [string]::IsNullOrWhiteSpace($repText) -or ($repText -notmatch $ExpectedMarker) -or ($repText -notmatch '"ok":\s*true')) {
+                throw "$Label failed (exit $exitCode) or invalid report file."
+              }
+            } finally {
+              if ($proc -and -not $proc.HasExited) {
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+              }
+            }
+          }
+
+          Invoke-ExeCheck $exe "--self-check" (Join-Path $env:RUNNER_TEMP "selfcheck_post_x64.txt") "ICE_SHARE_SELF_CHECK_OK" "SELF_CHECK_POST_X64"
+          Invoke-ExeCheck $exe "--smoke-test" (Join-Path $env:RUNNER_TEMP "smoke_post_x64.txt") "ICE_SHARE_SMOKE_TEST_OK" "SMOKE_TEST_POST_X64"
+          Invoke-ExeCheck $exe "--benchmark-helper" "dist/benchmark-windows-x64.txt" "ICE_SHARE_HELPER_BENCHMARK_OK" "BENCHMARK_POST_X64"
+
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($item.Name)" | Out-File -FilePath "$exe.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ice.Share-Windows-10-11-64bit
+          path: |
+            dist/Ice.Share-Windows-10-11-64bit.exe
+            dist/Ice.Share-Windows-10-11-64bit.exe.sha256
+            dist/benchmark-windows-x64.txt
+          if-no-files-found: error
+
+  build-windows-x86:
+    runs-on: windows-latest
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x86
+          cache: pip
+      - name: Verify required script, app_icon.ico & sensitive imports (pre-build)
+        id: script
+        shell: pwsh
+        run: |
+          if (Test-Path $env:SCRIPT_FILE) {
+            $scriptPath = $env:SCRIPT_FILE
+          } else {
+            $matches = @(Get-ChildItem -Filter "qr_local_transfer*.py" -File | Select-Object -ExpandProperty Name)
+            if ($matches.Count -eq 1) {
+              $scriptPath = $matches[0]
+              Write-Host "Auto-detected script: $scriptPath"
+            } elseif ($matches.Count -eq 0) {
+              throw "No script found! Expected '$env:SCRIPT_FILE' and no qr_local_transfer*.py file exists in repo."
+            } else {
+              $listText = $matches -join ", "
+              throw "Multiple matching scripts found ($listText). Set SCRIPT_FILE to the exact filename."
+            }
+          }
+          "path=$scriptPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if (-not (Test-Path "app_icon.ico")) {
+            throw "Required icon file 'app_icon.ico' is missing from the repository root."
+          }
+          python -c "import atexit, collections, concurrent.futures, gc, hashlib, io, re, signal, time, ctypes, http.client, http.server, ipaddress, json, secrets, shutil, socket, socketserver, struct, subprocess, tempfile, threading, tkinter, tkinter.font, tkinter.messagebox, urllib.parse, webbrowser, winreg, zipfile, zlib; print('CORE_IMPORTS_OK')"
+          if ($LASTEXITCODE -ne 0) {
+            throw "One or more core Python modules (including tkinter/tkinter.font) failed to import on Windows x86."
+          }
+      - name: Install pinned build dependencies (Windows x86)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller==$env:PYINSTALLER_VERSION" "pillow==$env:PILLOW_VERSION"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install pinned pyinstaller/pillow on x86."
+          }
+      - name: Verify syntax, self-check, smoke test & 32-stream benchmark (pre-build)
+        shell: pwsh
+        env:
+          QRLT_ALLOW_ANY_DRIVE: "1"
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          python -m py_compile "${{ steps.script.outputs.path }}"
+          if ($LASTEXITCODE -ne 0) { throw "py_compile failed on x86 (exit $LASTEXITCODE)!" }
+
+          function Invoke-PyCheck {
+            param([string]$Flag, [string]$ReportPath, [string]$ExpectedMarker, [string]$Label)
+            Remove-Item $ReportPath -ErrorAction SilentlyContinue
+            $env:QRLT_REPORT_FILE = $ReportPath
+            python "${{ steps.script.outputs.path }}" $Flag "--report-file=$ReportPath"
+            $rc = $LASTEXITCODE
+            $text = if (Test-Path $ReportPath) { Get-Content $ReportPath -Raw -Encoding UTF8 } else { "" }
+            Write-Host "${Label}: $text"
+            if ($rc -ne 0 -or -not (Test-Path $ReportPath) -or [string]::IsNullOrWhiteSpace($text) -or ($text -notmatch $ExpectedMarker) -or ($text -notmatch '"ok":\s*true')) {
+              throw "$Label failed on x86 (exit $rc)!"
+            }
+          }
+
+          Invoke-PyCheck "--self-check" (Join-Path $env:RUNNER_TEMP "selfcheck_pre_x86.txt") "ICE_SHARE_SELF_CHECK_OK" "SELF_CHECK_PRE_X86"
+          Invoke-PyCheck "--smoke-test" (Join-Path $env:RUNNER_TEMP "smoke_pre_x86.txt") "ICE_SHARE_SMOKE_TEST_OK" "SMOKE_TEST_PRE_X86"
+          Invoke-PyCheck "--benchmark-helper" (Join-Path $env:RUNNER_TEMP "benchmark_pre_x86.txt") "ICE_SHARE_HELPER_BENCHMARK_OK" "BENCHMARK_PRE_X86"
+      - name: Build Windows x86 standalone executable (includes --helper & --native-host)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "app_icon.ico")) {
+            throw "Required icon file 'app_icon.ico' is missing from the repository root."
+          }
+          $extraArgs = @(
+            "--log-level", "INFO",
+            "--icon", "app_icon.ico",
+            "--hidden-import", "winreg",
+            "--hidden-import", "hashlib",
+            "--hidden-import", "http.client",
+            "--hidden-import", "urllib.parse",
+            "--hidden-import", "tkinter",
+            "--hidden-import", "tkinter.font",
+            "--hidden-import", "tkinter.messagebox"
+          )
+          pyinstaller --noconfirm --clean --onefile --noconsole `
+            @extraArgs `
+            --name "Ice.Share-Windows-10-11-32bit-Universal" `
+            "${{ steps.script.outputs.path }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller failed on x86 with exit code $LASTEXITCODE."
+          }
+      - name: Post-build self-check, smoke test, 32-stream benchmark & SHA256
+        shell: pwsh
+        env:
+          QRLT_ALLOW_ANY_DRIVE: "1"
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          $exe = "dist/Ice.Share-Windows-10-11-32bit-Universal.exe"
+          if (-not (Test-Path $exe)) { throw "Built x86 executable missing: $exe" }
+          $item = Get-Item $exe
+          if ($item.Length -le 5MB) { throw "Built x86 executable is unexpectedly small: $exe" }
+
+          function Invoke-ExeCheck {
+            param(
+              [string]$ExePath,
+              [string]$Flag,
+              [string]$ReportPath,
+              [string]$ExpectedMarker,
+              [string]$Label,
+              [int]$TimeoutSec = 180
+            )
+            $fullRep = [System.IO.Path]::GetFullPath($ReportPath)
+            Remove-Item $fullRep -ErrorAction SilentlyContinue
+            $env:QRLT_REPORT_FILE = $fullRep
+            $proc = $null
+            $argList = @($Flag, "--report-file=$fullRep")
+            try {
+              $proc = Start-Process -FilePath $ExePath -ArgumentList $argList -PassThru -NoNewWindow
+              $finished = $proc.WaitForExit($TimeoutSec * 1000)
+              if (-not $finished) {
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                throw "$Label timed out after ${TimeoutSec}s."
+              }
+              $exitCode = $proc.ExitCode
+              $repText = if (Test-Path $fullRep) { Get-Content $fullRep -Raw -Encoding UTF8 } else { "" }
+              Write-Host "${Label}: $repText"
+              if ($exitCode -ne 0 -or -not (Test-Path $fullRep) -or [string]::IsNullOrWhiteSpace($repText) -or ($repText -notmatch $ExpectedMarker) -or ($repText -notmatch '"ok":\s*true')) {
+                throw "$Label failed on x86 (exit $exitCode) or invalid report file."
+              }
+            } finally {
+              if ($proc -and -not $proc.HasExited) {
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+              }
+            }
+          }
+
+          Invoke-ExeCheck $exe "--self-check" (Join-Path $env:RUNNER_TEMP "selfcheck_post_x86.txt") "ICE_SHARE_SELF_CHECK_OK" "SELF_CHECK_POST_X86"
+          Invoke-ExeCheck $exe "--smoke-test" (Join-Path $env:RUNNER_TEMP "smoke_post_x86.txt") "ICE_SHARE_SMOKE_TEST_OK" "SMOKE_TEST_POST_X86"
+          Invoke-ExeCheck $exe "--benchmark-helper" "dist/benchmark-windows-x86.txt" "ICE_SHARE_HELPER_BENCHMARK_OK" "BENCHMARK_POST_X86"
+
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($item.Name)" | Out-File -FilePath "$exe.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ice.Share-Windows-10-11-32bit-Universal
+          path: |
+            dist/Ice.Share-Windows-10-11-32bit-Universal.exe
+            dist/Ice.Share-Windows-10-11-32bit-Universal.exe.sha256
+            dist/benchmark-windows-x86.txt
+          if-no-files-found: error
+
+  build-macos:
+    continue-on-error: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-13
+            tag: macOS-x86_64
+          - runner: macos-latest
+            tag: macOS-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Verify required script, app_icon.ico & sensitive imports
+        id: script
+        run: |
+          set -euo pipefail
+          if [ -f "$SCRIPT_FILE" ]; then
+            SCRIPT_PATH="$SCRIPT_FILE"
+          else
+            shopt -s nullglob
+            MATCHES=(qr_local_transfer*.py)
+            shopt -u nullglob
+            if [ "${#MATCHES[@]}" -eq 1 ]; then
+              SCRIPT_PATH="${MATCHES[0]}"
+              echo "Auto-detected script: $SCRIPT_PATH"
+            elif [ "${#MATCHES[@]}" -eq 0 ]; then
+              echo "No script found! Expected '$SCRIPT_FILE' and no qr_local_transfer*.py file exists in repo." >&2
+              exit 1
+            else
+              echo "Multiple matching scripts found: ${MATCHES[*]}. Set SCRIPT_FILE to the exact filename." >&2
+              exit 1
+            fi
+          fi
+          echo "path=$SCRIPT_PATH" >> "$GITHUB_OUTPUT"
+          if [ ! -f "app_icon.ico" ]; then
+            echo "Required icon file 'app_icon.ico' is missing from the repository root." >&2
+            exit 1
+          fi
+          python -c "import atexit, collections, concurrent.futures, gc, hashlib, io, re, signal, time, http.client, http.server, ipaddress, json, secrets, shutil, socket, socketserver, struct, subprocess, tempfile, threading, tkinter, tkinter.font, tkinter.messagebox, urllib.parse, webbrowser, zipfile, zlib; print('CORE_IMPORTS_OK')"
+      - name: Install pinned build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller==$PYINSTALLER_VERSION" "pillow==$PILLOW_VERSION"
+      - name: Verify syntax, self-check, smoke test & 32-stream benchmark (pre-build)
+        env:
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          set -euo pipefail
+          python -m py_compile "${{ steps.script.outputs.path }}"
+          SC_REP="${RUNNER_TEMP:-/tmp}/selfcheck_pre.txt"
+          SM_REP="${RUNNER_TEMP:-/tmp}/smoke_pre.txt"
+          BM_REP="${RUNNER_TEMP:-/tmp}/benchmark_pre.txt"
+          rm -f "$SC_REP" "$SM_REP" "$BM_REP"
+          QRLT_REPORT_FILE="$SC_REP" python "${{ steps.script.outputs.path }}" --self-check --report-file "$SC_REP"
+          test -s "$SC_REP" && cat "$SC_REP" && grep -q "ICE_SHARE_SELF_CHECK_OK" "$SC_REP" && grep -Eq '"ok":\s*true' "$SC_REP"
+          QRLT_REPORT_FILE="$SM_REP" python "${{ steps.script.outputs.path }}" --smoke-test --report-file "$SM_REP"
+          test -s "$SM_REP" && cat "$SM_REP" && grep -q "ICE_SHARE_SMOKE_TEST_OK" "$SM_REP" && grep -Eq '"ok":\s*true' "$SM_REP"
+          QRLT_REPORT_FILE="$BM_REP" python "${{ steps.script.outputs.path }}" --benchmark-helper --report-file "$BM_REP"
+          test -s "$BM_REP" && cat "$BM_REP" && grep -q "ICE_SHARE_HELPER_BENCHMARK_OK" "$BM_REP" && grep -Eq '"ok":\s*true' "$BM_REP"
+      - name: Build macOS app (convert app_icon.ico -> .icns)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "app_icon.ico" || { echo "Required icon file 'app_icon.ico' is missing." >&2; exit 1; }
+          ICON_ICNS="${RUNNER_TEMP:-/tmp}/app_icon.icns"
+          ICONSET_DIR="${RUNNER_TEMP:-/tmp}/app_icon.iconset"
+          rm -rf "$ICONSET_DIR" "$ICON_ICNS"
+          mkdir -p "$ICONSET_DIR"
+          python - << 'PY' "$ICONSET_DIR" "$ICON_ICNS"
+          import subprocess, sys
+          from pathlib import Path
+          from PIL import Image
+
+          iconset_dir = Path(sys.argv[1])
+          icns_path = Path(sys.argv[2])
+          img = Image.open("app_icon.ico")
+          sizes = sorted(getattr(img, "ico", None).sizes(), key=lambda s: s[0] * s[1], reverse=True) if getattr(img, "ico", None) else [img.size]
+          base_size = sizes[0]
+          try:
+              base_img = img.ico.getimage(base_size).convert("RGBA")
+          except Exception:
+              base_img = img.convert("RGBA")
+
+          targets = [
+              ("icon_16x16.png", 16),
+              ("icon_16x16@2x.png", 32),
+              ("icon_32x32.png", 32),
+              ("icon_32x32@2x.png", 64),
+              ("icon_128x128.png", 128),
+              ("icon_128x128@2x.png", 256),
+              ("icon_256x256.png", 256),
+              ("icon_256x256@2x.png", 512),
+              ("icon_512x512.png", 512),
+              ("icon_512x512@2x.png", 1024),
+          ]
+          resample = getattr(Image, "Resampling", Image).LANCZOS
+          for fname, px in targets:
+              base_img.resize((px, px), resample).save(iconset_dir / fname, format="PNG")
+
+          try:
+              subprocess.run(["iconutil", "-c", "icns", str(iconset_dir), "-o", str(icns_path)], check=True)
+          except Exception as exc:
+              print(f"iconutil fallback to Pillow ICNS ({exc})", flush=True)
+              base_img.save(icns_path, format="ICNS")
+          assert icns_path.is_file() and icns_path.stat().st_size > 0, "Generated .icns is empty"
+          print(f"ICON_ICNS_OK: {icns_path} ({icns_path.stat().st_size} bytes)")
+          PY
+          test -s "$ICON_ICNS"
+          EXTRA_ARGS=(--icon "$ICON_ICNS" --hidden-import hashlib --hidden-import http.client --hidden-import urllib.parse --hidden-import tkinter --hidden-import tkinter.font --hidden-import tkinter.messagebox)
+          pyinstaller --noconfirm --clean --windowed --log-level INFO \
+            "${EXTRA_ARGS[@]}" \
+            --name "Ice.Share-${{ matrix.tag }}" \
+            "${{ steps.script.outputs.path }}"
+      - name: Post-build self-check, smoke test, 32-stream benchmark & SHA256
+        env:
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          set -euo pipefail
+          APP_PATH="dist/Ice.Share-${{ matrix.tag }}.app"
+          BIN_PATH="${APP_PATH}/Contents/MacOS/Ice.Share-${{ matrix.tag }}"
+          test -f "$BIN_PATH"
+          SC_REP="${RUNNER_TEMP:-/tmp}/selfcheck_post.txt"
+          SM_REP="${RUNNER_TEMP:-/tmp}/smoke_post.txt"
+          BM_REP="dist/benchmark-${{ matrix.tag }}.txt"
+          rm -f "$SC_REP" "$SM_REP" "$BM_REP"
+          QRLT_REPORT_FILE="$SC_REP" "$BIN_PATH" --self-check --report-file "$SC_REP"
+          test -s "$SC_REP" && cat "$SC_REP" && grep -q "ICE_SHARE_SELF_CHECK_OK" "$SC_REP" && grep -Eq '"ok":\s*true' "$SC_REP"
+          QRLT_REPORT_FILE="$SM_REP" "$BIN_PATH" --smoke-test --report-file "$SM_REP"
+          test -s "$SM_REP" && cat "$SM_REP" && grep -q "ICE_SHARE_SMOKE_TEST_OK" "$SM_REP" && grep -Eq '"ok":\s*true' "$SM_REP"
+          QRLT_REPORT_FILE="$(pwd)/$BM_REP" "$BIN_PATH" --benchmark-helper --report-file "$(pwd)/$BM_REP"
+          test -s "$BM_REP" && cat "$BM_REP" && grep -q "ICE_SHARE_HELPER_BENCHMARK_OK" "$BM_REP" && grep -Eq '"ok":\s*true' "$BM_REP"
+          ZIP_PATH="dist/Ice.Share-${{ matrix.tag }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
+          test -f "$ZIP_PATH"
+          shasum -a 256 "$ZIP_PATH" | tee "${ZIP_PATH}.sha256"
+          test -s "${ZIP_PATH}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ice.Share-${{ matrix.tag }}
+          path: |
+            dist/Ice.Share-${{ matrix.tag }}.zip
+            dist/Ice.Share-${{ matrix.tag }}.zip.sha256
+            dist/benchmark-${{ matrix.tag }}.txt
+          if-no-files-found: error
+
+  build-linux-x86_64:
+    continue-on-error: false
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Verify required script, app_icon.ico & sensitive imports
+        id: script
+        run: |
+          set -euo pipefail
+          if [ -f "$SCRIPT_FILE" ]; then
+            SCRIPT_PATH="$SCRIPT_FILE"
+          else
+            shopt -s nullglob
+            MATCHES=(qr_local_transfer*.py)
+            shopt -u nullglob
+            if [ "${#MATCHES[@]}" -eq 1 ]; then
+              SCRIPT_PATH="${MATCHES[0]}"
+              echo "Auto-detected script: $SCRIPT_PATH"
+            elif [ "${#MATCHES[@]}" -eq 0 ]; then
+              echo "No script found! Expected '$SCRIPT_FILE' and no qr_local_transfer*.py file exists in repo." >&2
+              exit 1
+            else
+              echo "Multiple matching scripts found: ${MATCHES[*]}. Set SCRIPT_FILE to the exact filename." >&2
+              exit 1
+            fi
+          fi
+          echo "path=$SCRIPT_PATH" >> "$GITHUB_OUTPUT"
+          if [ ! -f "app_icon.ico" ]; then
+            echo "Required icon file 'app_icon.ico' is missing from the repository root." >&2
+            exit 1
+          fi
+          python -c "import atexit, collections, concurrent.futures, gc, hashlib, io, re, signal, time, http.client, http.server, ipaddress, json, secrets, shutil, socket, socketserver, struct, subprocess, tempfile, threading, urllib.parse, webbrowser, zipfile, zlib; print('CORE_IMPORTS_OK')"
+      - name: Install optional Tkinter package
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y --no-install-recommends python3-tk || true
+      - name: Install pinned build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller==$PYINSTALLER_VERSION" "pillow==$PILLOW_VERSION"
+      - name: Verify syntax, self-check, smoke test & 32-stream benchmark (pre-build)
+        env:
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          set -euo pipefail
+          python -m py_compile "${{ steps.script.outputs.path }}"
+          SC_REP="${RUNNER_TEMP:-/tmp}/selfcheck_pre.txt"
+          SM_REP="${RUNNER_TEMP:-/tmp}/smoke_pre.txt"
+          BM_REP="${RUNNER_TEMP:-/tmp}/benchmark_pre.txt"
+          rm -f "$SC_REP" "$SM_REP" "$BM_REP"
+          QRLT_REPORT_FILE="$SC_REP" python "${{ steps.script.outputs.path }}" --self-check --report-file "$SC_REP"
+          test -s "$SC_REP" && cat "$SC_REP" && grep -q "ICE_SHARE_SELF_CHECK_OK" "$SC_REP" && grep -Eq '"ok":\s*true' "$SC_REP"
+          QRLT_REPORT_FILE="$SM_REP" python "${{ steps.script.outputs.path }}" --smoke-test --report-file "$SM_REP"
+          test -s "$SM_REP" && cat "$SM_REP" && grep -q "ICE_SHARE_SMOKE_TEST_OK" "$SM_REP" && grep -Eq '"ok":\s*true' "$SM_REP"
+          QRLT_REPORT_FILE="$BM_REP" python "${{ steps.script.outputs.path }}" --benchmark-helper --report-file "$BM_REP"
+          test -s "$BM_REP" && cat "$BM_REP" && grep -q "ICE_SHARE_HELPER_BENCHMARK_OK" "$BM_REP" && grep -Eq '"ok":\s*true' "$BM_REP"
+      - name: Build Linux x86_64 binary (convert app_icon.ico -> .png)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "app_icon.ico" || { echo "Required icon file 'app_icon.ico' is missing." >&2; exit 1; }
+          ICON_PNG="${RUNNER_TEMP:-/tmp}/app_icon.png"
+          rm -f "$ICON_PNG"
+          python - << 'PY' "$ICON_PNG"
+          import sys
+          from pathlib import Path
+          from PIL import Image
+
+          out_png = Path(sys.argv[1])
+          img = Image.open("app_icon.ico")
+          sizes = sorted(getattr(img, "ico", None).sizes(), key=lambda s: s[0] * s[1], reverse=True) if getattr(img, "ico", None) else [img.size]
+          best_size = sizes[0]
+          try:
+              best_img = img.ico.getimage(best_size).convert("RGBA")
+          except Exception:
+              best_img = img.convert("RGBA")
+          best_img.save(out_png, format="PNG")
+          assert out_png.is_file() and out_png.stat().st_size > 0, "Generated PNG icon is empty"
+          print(f"ICON_PNG_OK: {out_png} ({best_size[0]}x{best_size[1]}, {out_png.stat().st_size} bytes)")
+          PY
+          test -s "$ICON_PNG"
+          EXTRA_ARGS=(--icon "$ICON_PNG" --hidden-import hashlib --hidden-import http.client --hidden-import urllib.parse --hidden-import tkinter --hidden-import tkinter.font --hidden-import tkinter.messagebox)
+          pyinstaller --noconfirm --clean --onefile --log-level INFO \
+            "${EXTRA_ARGS[@]}" \
+            --name "Ice.Share-Linux-x86_64" \
+            "${{ steps.script.outputs.path }}"
+      - name: Post-build self-check, smoke test, 32-stream benchmark, archive & SHA256
+        env:
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          set -euo pipefail
+          BIN_PATH="dist/Ice.Share-Linux-x86_64"
+          test -f "$BIN_PATH" && chmod +x "$BIN_PATH"
+          SC_REP="${RUNNER_TEMP:-/tmp}/selfcheck_post.txt"
+          SM_REP="${RUNNER_TEMP:-/tmp}/smoke_post.txt"
+          BM_REP="dist/benchmark-linux-x86_64.txt"
+          rm -f "$SC_REP" "$SM_REP" "$BM_REP"
+          QRLT_REPORT_FILE="$SC_REP" "$BIN_PATH" --self-check --report-file "$SC_REP"
+          test -s "$SC_REP" && cat "$SC_REP" && grep -q "ICE_SHARE_SELF_CHECK_OK" "$SC_REP" && grep -Eq '"ok":\s*true' "$SC_REP"
+          QRLT_REPORT_FILE="$SM_REP" "$BIN_PATH" --smoke-test --report-file "$SM_REP"
+          test -s "$SM_REP" && cat "$SM_REP" && grep -q "ICE_SHARE_SMOKE_TEST_OK" "$SM_REP" && grep -Eq '"ok":\s*true' "$SM_REP"
+          QRLT_REPORT_FILE="$(pwd)/$BM_REP" "$BIN_PATH" --benchmark-helper --report-file "$(pwd)/$BM_REP"
+          test -s "$BM_REP" && cat "$BM_REP" && grep -q "ICE_SHARE_HELPER_BENCHMARK_OK" "$BM_REP" && grep -Eq '"ok":\s*true' "$BM_REP"
+          TGZ_PATH="dist/Ice.Share-Linux-x86_64.tar.gz"
+          tar -czf "$TGZ_PATH" -C dist "Ice.Share-Linux-x86_64"
+          test -f "$TGZ_PATH"
+          sha256sum "$TGZ_PATH" | tee "${TGZ_PATH}.sha256"
+          test -s "${TGZ_PATH}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ice.Share-Linux-x86_64
+          path: |
+            dist/Ice.Share-Linux-x86_64.tar.gz
+            dist/Ice.Share-Linux-x86_64.tar.gz.sha256
+            dist/benchmark-linux-x86_64.txt
+          if-no-files-found: error
+
+  build-linux-arm64:
+    # نسخة Linux ARM64 — اختيارية ومعزولة حتى لا تلوّث نتائج البناء الأساسية
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_arm64 }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Verify required script, app_icon.ico & sensitive imports
+        id: script
+        run: |
+          set -euo pipefail
+          if [ -f "$SCRIPT_FILE" ]; then
+            SCRIPT_PATH="$SCRIPT_FILE"
+          else
+            shopt -s nullglob
+            MATCHES=(qr_local_transfer*.py)
+            shopt -u nullglob
+            if [ "${#MATCHES[@]}" -eq 1 ]; then
+              SCRIPT_PATH="${MATCHES[0]}"
+              echo "Auto-detected script: $SCRIPT_PATH"
+            elif [ "${#MATCHES[@]}" -eq 0 ]; then
+              echo "No script found! Expected '$SCRIPT_FILE' and no qr_local_transfer*.py file exists in repo." >&2
+              exit 1
+            else
+              echo "Multiple matching scripts found: ${MATCHES[*]}. Set SCRIPT_FILE to the exact filename." >&2
+              exit 1
+            fi
+          fi
+          echo "path=$SCRIPT_PATH" >> "$GITHUB_OUTPUT"
+          if [ ! -f "app_icon.ico" ]; then
+            echo "Required icon file 'app_icon.ico' is missing from the repository root." >&2
+            exit 1
+          fi
+          python -c "import atexit, collections, concurrent.futures, gc, hashlib, io, re, signal, time, http.client, http.server, ipaddress, json, secrets, shutil, socket, socketserver, struct, subprocess, tempfile, threading, urllib.parse, webbrowser, zipfile, zlib; print('CORE_IMPORTS_OK')"
+      - name: Install optional Tkinter package
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y --no-install-recommends python3-tk || true
+      - name: Install pinned build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller==$PYINSTALLER_VERSION" "pillow==$PILLOW_VERSION"
+      - name: Verify syntax, self-check, smoke test & 32-stream benchmark (pre-build)
+        env:
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          set -euo pipefail
+          python -m py_compile "${{ steps.script.outputs.path }}"
+          SC_REP="${RUNNER_TEMP:-/tmp}/selfcheck_pre.txt"
+          SM_REP="${RUNNER_TEMP:-/tmp}/smoke_pre.txt"
+          BM_REP="${RUNNER_TEMP:-/tmp}/benchmark_pre.txt"
+          rm -f "$SC_REP" "$SM_REP" "$BM_REP"
+          QRLT_REPORT_FILE="$SC_REP" python "${{ steps.script.outputs.path }}" --self-check --report-file "$SC_REP"
+          test -s "$SC_REP" && cat "$SC_REP" && grep -q "ICE_SHARE_SELF_CHECK_OK" "$SC_REP" && grep -Eq '"ok":\s*true' "$SC_REP"
+          QRLT_REPORT_FILE="$SM_REP" python "${{ steps.script.outputs.path }}" --smoke-test --report-file "$SM_REP"
+          test -s "$SM_REP" && cat "$SM_REP" && grep -q "ICE_SHARE_SMOKE_TEST_OK" "$SM_REP" && grep -Eq '"ok":\s*true' "$SM_REP"
+          QRLT_REPORT_FILE="$BM_REP" python "${{ steps.script.outputs.path }}" --benchmark-helper --report-file "$BM_REP"
+          test -s "$BM_REP" && cat "$BM_REP" && grep -q "ICE_SHARE_HELPER_BENCHMARK_OK" "$BM_REP" && grep -Eq '"ok":\s*true' "$BM_REP"
+      - name: Build Linux ARM64 binary (convert app_icon.ico -> .png)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "app_icon.ico" || { echo "Required icon file 'app_icon.ico' is missing." >&2; exit 1; }
+          ICON_PNG="${RUNNER_TEMP:-/tmp}/app_icon.png"
+          rm -f "$ICON_PNG"
+          python - << 'PY' "$ICON_PNG"
+          import sys
+          from pathlib import Path
+          from PIL import Image
+
+          out_png = Path(sys.argv[1])
+          img = Image.open("app_icon.ico")
+          sizes = sorted(getattr(img, "ico", None).sizes(), key=lambda s: s[0] * s[1], reverse=True) if getattr(img, "ico", None) else [img.size]
+          best_size = sizes[0]
+          try:
+              best_img = img.ico.getimage(best_size).convert("RGBA")
+          except Exception:
+              best_img = img.convert("RGBA")
+          best_img.save(out_png, format="PNG")
+          assert out_png.is_file() and out_png.stat().st_size > 0, "Generated PNG icon is empty"
+          print(f"ICON_PNG_OK: {out_png} ({best_size[0]}x{best_size[1]}, {out_png.stat().st_size} bytes)")
+          PY
+          test -s "$ICON_PNG"
+          EXTRA_ARGS=(--icon "$ICON_PNG" --hidden-import hashlib --hidden-import http.client --hidden-import urllib.parse --hidden-import tkinter --hidden-import tkinter.font --hidden-import tkinter.messagebox)
+          pyinstaller --noconfirm --clean --onefile --log-level INFO \
+            "${EXTRA_ARGS[@]}" \
+            --name "Ice.Share-Linux-arm64" \
+            "${{ steps.script.outputs.path }}"
+      - name: Post-build self-check, smoke test, 32-stream benchmark, archive & SHA256
+        env:
+          QRLT_HELPER_PORT: ${{ env.QRLT_HELPER_PORT }}
+        run: |
+          set -euo pipefail
+          BIN_PATH="dist/Ice.Share-Linux-arm64"
+          test -f "$BIN_PATH" && chmod +x "$BIN_PATH"
+          SC_REP="${RUNNER_TEMP:-/tmp}/selfcheck_post.txt"
+          SM_REP="${RUNNER_TEMP:-/tmp}/smoke_post.txt"
+          BM_REP="dist/benchmark-linux-arm64.txt"
+          rm -f "$SC_REP" "$SM_REP" "$BM_REP"
+          QRLT_REPORT_FILE="$SC_REP" "$BIN_PATH" --self-check --report-file "$SC_REP"
+          test -s "$SC_REP" && cat "$SC_REP" && grep -q "ICE_SHARE_SELF_CHECK_OK" "$SC_REP" && grep -Eq '"ok":\s*true' "$SC_REP"
+          QRLT_REPORT_FILE="$SM_REP" "$BIN_PATH" --smoke-test --report-file "$SM_REP"
+          test -s "$SM_REP" && cat "$SM_REP" && grep -q "ICE_SHARE_SMOKE_TEST_OK" "$SM_REP" && grep -Eq '"ok":\s*true' "$SM_REP"
+          QRLT_REPORT_FILE="$(pwd)/$BM_REP" "$BIN_PATH" --benchmark-helper --report-file "$(pwd)/$BM_REP"
+          test -s "$BM_REP" && cat "$BM_REP" && grep -q "ICE_SHARE_HELPER_BENCHMARK_OK" "$BM_REP" && grep -Eq '"ok":\s*true' "$BM_REP"
+          TGZ_PATH="dist/Ice.Share-Linux-arm64.tar.gz"
+          tar -czf "$TGZ_PATH" -C dist "Ice.Share-Linux-arm64"
+          test -f "$TGZ_PATH"
+          sha256sum "$TGZ_PATH" | tee "${TGZ_PATH}.sha256"
+          test -s "${TGZ_PATH}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ice.Share-Linux-arm64
+          path: |
+            dist/Ice.Share-Linux-arm64.tar.gz
+            dist/Ice.Share-Linux-arm64.tar.gz.sha256
+            dist/benchmark-linux-arm64.txt
+          if-no-files-found: error
